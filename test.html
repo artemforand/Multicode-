@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сжатие медиа</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:720px;margin:0 auto;padding:16px}
+  .box{display:block;border:2px dashed #555;border-radius:12px;padding:28px;text-align:center;cursor:pointer}
+  label.row{display:block;margin-top:16px}
+  input[type=range],select{width:100%;margin-top:6px}
+  select{padding:8px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
+  img{width:100%;border-radius:8px}
+  figure{margin:0}
+  video,audio{width:100%;margin-top:12px}
+  [hidden]{display:none!important}
+  .types{display:flex;gap:8px;margin-bottom:12px}
+  .types button{flex:1;padding:14px 4px;font-size:15px;cursor:pointer;border-radius:10px;border:1px solid #555;background:#222;color:#eee}
+  #go{width:100%;padding:14px;margin-top:16px;font-size:16px;cursor:pointer}
+  .dl{display:none;background:#4f7cff;color:#fff;padding:14px;border-radius:10px;text-align:center;text-decoration:none;margin-top:16px}
+</style>
+</head>
+<body>
+<h2>Сжатие фото, звука и видео</h2>
+<div class="types">
+  <button data-accept="image/*">🖼 Изображение</button>
+  <button data-accept="video/*,.mkv">🎬 Видео</button>
+  <button data-accept="audio/*">🎵 Звук</button>
+</div>
+<label class="box" id="drop">Нажми или перетащи файл: фото, звук или видео
+  <input type="file" id="file" accept="image/*,audio/*,video/*" hidden>
+</label>
+
+<label class="row">Сила сжатия: <b id="val">20</b>%
+  <input type="range" id="power" min="0" max="95" value="20">
+</label>
+
+<label class="row" id="sizeRow">Макс. сторона
+  <select id="size">
+    <option value="0">Оригинал</option>
+    <option value="2560">2560 px</option>
+    <option value="1920">1920 px</option>
+    <option value="1280">1280 px</option>
+  </select>
+</label>
+
+<div id="videoOpts" hidden>
+  <label class="row">Видео сжать в
+    <select id="mode">
+      <option value="webm">WebM: видео со звуком в одном файле (быстрее)</option>
+      <option value="webp">Анимированный WebP + звук отдельно (для коротких роликов)</option>
+    </select>
+  </label>
+  <label class="row">Кадров в секунду
+    <select id="fps"><option>10</option><option selected>15</option><option>24</option></select>
+  </label>
+</div>
+<label class="row" id="speedRow" hidden>Режим видео
+  <select id="speed"><option value="45">Быстро</option><option value="24">Плавно (медленнее, меньше пропусков кадров)</option></select>
+</label>
+<button id="go" hidden>Сжать</button>
+<p id="info"></p>
+<a id="download" class="dl">Скачать</a>
+<a id="download2" class="dl">Скачать звук</a>
+<div id="player"></div>
+<div class="grid" id="grid" hidden>
+  <figure><img id="before" alt="До"><figcaption>До</figcaption></figure>
+  <figure><img id="after" alt="После"><figcaption>После</figcaption></figure>
+</div>
+
+<script>
+/**
+ * Сжимает картинку в WebP.
+ * @param {File|Blob} file   исходное изображение
+ * @param {number} strength  сила сжатия 0..100 (больше = меньше вес)
+ * @param {number} maxSide   макс. сторона в px, 0 = не менять
+ * @returns {Promise<{blob:Blob,width:number,height:number}>}
+ */
+async function compressToWebP(file, strength = 20, maxSide = 0) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const k = maxSide ? Math.min(1, maxSide / Math.max(bmp.width, bmp.height)) : 1;
+  const width = Math.max(1, Math.round(bmp.width * k));
+  const height = Math.max(1, Math.round(bmp.height * k));
+
+  const draw = (src, w, h) => {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, 0, 0, w, h);
+    return c;
+  };
+
+  // уменьшаем поэтапно (по половине), так картинка остаётся чётче
+  let src = bmp, w = bmp.width, h = bmp.height;
+  while (w / 2 > width && h / 2 > height) {
+    w = Math.round(w / 2); h = Math.round(h / 2);
+    src = draw(src, w, h);
+  }
+  const canvas = draw(src, width, height);
+  bmp.close();
+
+  const quality = Math.min(1, Math.max(0.05, 1 - strength / 100));
+  const blob = await new Promise(res => canvas.toBlob(res, 'image/webp', quality));
+  if (!blob) throw new Error('Не удалось сжать (возможно, картинка слишком большая)');
+  if (blob.type !== 'image/webp') throw new Error('Этот браузер не умеет сохранять WebP. Открой в Chrome, Edge или Firefox');
+  return { blob, width, height };
+}
+
+/** Определяет тип файла: 'image' | 'audio' | 'video' | null */
+function detectKind(f) {
+  const t = f.type.split('/')[0];
+  const ext = f.name.split('.').pop().toLowerCase();
+  if (['mp4','mov','mkv','avi','m4v'].includes(ext)) return 'video';
+  if (['image','audio','video'].includes(t)) return t;
+  if (['jpg','jpeg','png','gif','bmp','webp','avif'].includes(ext)) return 'image';
+  if (['mp3','wav','ogg','opus','flac','m4a','aac'].includes(ext)) return 'audio';
+  if (ext === 'webm') return 'video';
+  return null;
+}
+
+const pickType = list => list.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+const kbps = (strength, max, min) => Math.round(max - (max - min) * strength / 100) * 1000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** Собирает файл WebM из уже закодированных пакетов */
+function muxWebM(video, audio, duration) {
+  const join = a => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+  const bytes = (n, len) => { const o = new Uint8Array(len); for (let i = len - 1; i >= 0; i--) { o[i] = n % 256; n = Math.floor(n / 256); } return o; };
+  const el = (id, ...data) => {
+    const d = join(data), size = bytes(d.length, 8); size[0] = 1;
+    return join([bytes(id, Math.ceil(Math.log2(id + 1) / 8)), size, d]);
+  };
+  const num = (id, n) => el(id, bytes(n, 6));
+  const str = (id, t) => el(id, new TextEncoder().encode(t));
+  const float = (id, n) => { const d = new Uint8Array(8); new DataView(d.buffer).setFloat64(0, n); return el(id, d); };
+
+  const tracks = [];
+  if (video) tracks.push(el(0xAE, num(0xD7, 1), num(0x73C5, 1), num(0x83, 1), str(0x86, video.codec),
+    el(0xE0, num(0xB0, video.width), num(0xBA, video.height))));
+  if (audio) tracks.push(el(0xAE, num(0xD7, 2), num(0x73C5, 2), num(0x83, 2), str(0x86, 'A_OPUS'),
+    el(0x63A2, audio.head), num(0x56AA, 6500000), num(0x56BB, 80000000),
+    el(0xE1, float(0xB5, 48000), num(0x9F, audio.channels))));
+
+  const packets = [
+    ...(video ? video.packets.map(p => ({ ...p, track: 1 })) : []),
+    ...(audio ? audio.packets.map(p => ({ ...p, track: 2 })) : [])
+  ].sort((a, b) => a.time - b.time);
+
+  const clusters = [];
+  let base = 0, blocks = null;
+  const flush = () => blocks && clusters.push(el(0x1F43B675, num(0xE7, base), ...blocks));
+  for (const p of packets) {
+    if (!blocks || p.time - base > 30000 || (p.track === 1 && p.key && p.time > base)) { flush(); base = p.time; blocks = []; }
+    const rel = p.time - base;
+    blocks.push(el(0xA3, Uint8Array.of(0x80 | p.track, rel >> 8, rel & 255, p.key ? 0x80 : 0), p.data));
+  }
+  flush();
+
+  const header = el(0x1A45DFA3, num(0x4286, 1), num(0x42F7, 1), num(0x42F2, 4), num(0x42F3, 8), str(0x4282, 'webm'), num(0x4287, 4), num(0x4285, 2));
+  const segment = el(0x18538067,
+    el(0x1549A966, num(0x2AD7B1, 1000000), float(0x4489, duration * 1000), str(0x4D80, 'compressor'), str(0x5741, 'compressor')),
+    el(0x1654AE6B, ...tracks), ...clusters);
+  return new Blob([header, segment], { type: video ? 'video/webm' : 'audio/webm' });
+}
+
+const packet = chunk => {
+  const data = new Uint8Array(chunk.byteLength);
+  chunk.copyTo(data);
+  return { data, time: Math.max(0, Math.round(chunk.timestamp / 1000)), key: chunk.type === 'key' };
+};
+
+/** Кодирует звуковую дорожку файла в Opus так быстро, как может процессор */
+async function encodeOpus(file, strength, progress, maxKbps = 160) {
+  if (!window.AudioEncoder) throw new Error('Браузер не поддерживает быстрое сжатие. Открой в свежем Chrome или Edge');
+  let buf;
+  try { buf = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(await file.arrayBuffer()); }
+  catch { throw Object.assign(new Error('Звук не найден или формат не поддерживается'), { noAudio: true }); }
+  const channels = Math.min(2, buf.numberOfChannels), packets = [];
+  let head, error;
+  const enc = new AudioEncoder({
+    output: (chunk, meta) => {
+      const d = meta?.decoderConfig?.description;
+      if (d) head = new Uint8Array(ArrayBuffer.isView(d) ? d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) : d.slice(0));
+      packets.push({ ...packet(chunk), samples: Math.round((chunk.duration ?? 20000) * 0.048) });
+    },
+    error: e => error = e
+  });
+  enc.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: channels, bitrate: kbps(strength, maxKbps, 32) });
+  for (let i = 0; i < buf.length; i += 48000) {
+    const n = Math.min(48000, buf.length - i), data = new Float32Array(n * channels);
+    for (let c = 0; c < channels; c++) data.set(buf.getChannelData(c).subarray(i, i + n), c * n);
+    const frame = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: n, numberOfChannels: channels, timestamp: Math.round(i / 48000 * 1e6), data });
+    enc.encode(frame); frame.close();
+    while (enc.encodeQueueSize > 50 && !error) await sleep(5);
+    if (error) throw error;
+    progress(i / buf.length);
+  }
+  await enc.flush(); enc.close();
+  if (!head) { // стандартный заголовок Opus, если браузер его не передал
+    head = Uint8Array.of(79,112,117,115,72,101,97,100, 1, channels, 56,1, 128,187,0,0, 0,0, 0);
+  }
+  return { packets, head, channels, duration: buf.duration };
+}
+
+/** Собирает аудиофайл Ogg Opus из закодированных пакетов */
+function muxOgg({ packets, head, duration }) {
+  const crcTable = Array.from({ length: 256 }, (_, i) => {
+    let r = i << 24;
+    for (let k = 0; k < 8; k++) r = r & 0x80000000 ? (r << 1) ^ 0x04c11db7 : r << 1;
+    return r >>> 0;
+  });
+  const pages = [];
+  const page = (list, granule, flags) => {
+    const lacing = [];
+    for (const d of list) {
+      for (let n = d.length; ; n -= 255) { lacing.push(Math.min(n, 255)); if (n < 255) break; }
+    }
+    const out = new Uint8Array(27 + lacing.length + list.reduce((n, d) => n + d.length, 0));
+    const view = new DataView(out.buffer);
+    out.set([79, 103, 103, 83, 0, flags]);          // "OggS"
+    view.setBigUint64(6, BigInt(granule), true);
+    view.setUint32(14, 1, true);                    // номер потока
+    view.setUint32(18, pages.length, true);         // номер страницы
+    out[26] = lacing.length;
+    out.set(lacing, 27);
+    let p = 27 + lacing.length;
+    for (const d of list) { out.set(d, p); p += d.length; }
+    let crc = 0;
+    for (const b of out) crc = ((crc << 8) ^ crcTable[(crc >>> 24) ^ b]) >>> 0;
+    view.setUint32(22, crc, true);
+    pages.push(out);
+  };
+  const preSkip = head[10] | head[11] << 8;
+  const text = new TextEncoder().encode('compressor');
+  const tags = new Uint8Array(16 + text.length);
+  tags.set(new TextEncoder().encode('OpusTags'));
+  tags[8] = text.length; tags.set(text, 12);
+  page([head], 0, 2);
+  page([tags], 0, 0);
+  const total = preSkip + Math.round(duration * 48000);
+  let samples = 0;
+  for (let i = 0; i < packets.length; i += 40) {
+    const group = packets.slice(i, i + 40), last = i + 40 >= packets.length;
+    samples += group.reduce((n, p) => n + p.samples, 0);
+    page(group.map(p => p.data), last ? Math.min(samples, total) : samples, last ? 4 : 0);
+  }
+  return new Blob(pages, { type: 'audio/ogg' });
+}
+
+async function compressAudio(file, strength, progress) {
+  const a = await encodeOpus(file, strength, progress);
+  return muxOgg(a);
+}
+
+async function openVideo(file) {
+  const v = document.createElement('video');
+  v.preload = 'auto'; v.playsInline = true; v.muted = true;
+  v.src = URL.createObjectURL(file);
+  await new Promise((res, rej) => {
+    v.onloadeddata = res;
+    v.onerror = () => rej(new Error('Браузер не может открыть это видео'));
+  });
+  if (!isFinite(v.duration)) { await seek(v, 1e9); await seek(v, 0); }
+  if (!v.videoWidth) throw new Error('В файле нет видеодорожки');
+  return v;
+}
+
+function seek(v, time) {
+  return new Promise(res => { v.onseeked = res; v.currentTime = time; });
+}
+
+function videoCanvas(v, maxSide) {
+  const k = maxSide ? Math.min(1, maxSide / Math.max(v.videoWidth, v.videoHeight)) : 1;
+  const c = document.createElement('canvas');
+  c.width = Math.max(2, Math.round(v.videoWidth * k / 2) * 2);
+  c.height = Math.max(2, Math.round(v.videoHeight * k / 2) * 2);
+  return c;
+}
+
+/** Проигрывает видео ускоренно и отдаёт кадры с их временем */
+async function grabFrames(v, canvas, fps, onFrame, busyNow, progress) {
+  if (!v.requestVideoFrameCallback) throw new Error('Обнови браузер: нужен свежий Chrome или Edge');
+  const ctx = canvas.getContext('2d');
+  v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.append(v);
+  let next = 0, last = -1;
+  const take = time => {
+    if (time <= last || time + 0.001 < next) return;
+    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+    onFrame(time);
+    last = time;
+    next = (Math.floor(time * fps + 0.01) + 1) / fps;
+  };
+  take(0);
+  try {
+    await new Promise((res, rej) => {
+      let waiting = false, finished = false;
+      const step = async (_, meta) => {
+        if (finished) return;
+        try {
+          take(meta.mediaTime);
+          progress(Math.min(1, meta.mediaTime / v.duration));
+          v.requestVideoFrameCallback(step);
+          if (busyNow() && !waiting) { // кодировщик не успевает — ставим на паузу
+            waiting = true; v.pause();
+            while (busyNow()) await sleep(5);
+            waiting = false;
+            if (!finished) await v.play();
+          }
+        } catch (e) { rej(e); }
+      };
+      v.requestVideoFrameCallback(step);
+      v.onended = () => { finished = true; res(); };
+      v.onerror = () => rej(new Error('Ошибка чтения видео'));
+      v.playbackRate = Math.max(1, +$('speed').value / fps); // быстрее нельзя: браузер начнёт пропускать кадры
+      v.play().catch(rej);
+    });
+  } finally { v.pause(); v.remove(); }
+}
+
+/** Собирает анимированный WebP из отдельных WebP-кадров */
+function muxWebP(frames, width, height) {
+  const le = (n, size) => Uint8Array.from({ length: size }, (_, i) => (n >> (8 * i)) & 255);
+  const join = arr => {
+    const out = new Uint8Array(arr.reduce((s, a) => s + a.length, 0));
+    let p = 0; for (const a of arr) { out.set(a, p); p += a.length; }
+    return out;
+  };
+  const text = s => new TextEncoder().encode(s);
+  const chunk = (name, data) => join([text(name), le(data.length, 4), data, new Uint8Array(data.length & 1)]);
+  let alpha = false;
+  const anmf = frames.map(({ bytes, duration }) => {
+    const view = new DataView(bytes.buffer), parts = [];
+    for (let p = 12; p + 8 <= bytes.length;) {
+      const name = String.fromCharCode(...bytes.subarray(p, p + 4));
+      const len = view.getUint32(p + 4, true), end = p + 8 + len + (len & 1);
+      if (['ALPH', 'VP8 ', 'VP8L'].includes(name)) parts.push(bytes.subarray(p, end));
+      if (name === 'ALPH' || name === 'VP8L') alpha = true;
+      p = end;
+    }
+    return chunk('ANMF', join([le(0, 3), le(0, 3), le(width - 1, 3), le(height - 1, 3), le(duration, 3), le(2, 1), ...parts]));
+  });
+  const body = join([
+    text('WEBP'),
+    chunk('VP8X', join([le(alpha ? 0x12 : 0x02, 4), le(width - 1, 3), le(height - 1, 3)])),
+    chunk('ANIM', new Uint8Array(6)),
+    ...anmf
+  ]);
+  return new Blob([text('RIFF'), le(body.length, 4), body], { type: 'image/webp' });
+}
+
+/** Видео -> анимированный WebP (без звука) */
+async function videoToWebP(file, strength, maxSide, fps, progress) {
+  const v = await openVideo(file);
+  if (v.duration > 60) throw new Error('Для WebP ролик должен быть до 60 секунд. Выбери WebM');
+  const c = videoCanvas(v, maxSide || 720);
+  const quality = Math.max(0.05, 1 - strength / 100), shots = [];
+  let pending = 0;
+  await grabFrames(v, c, fps, time => {
+    pending++;
+    shots.push({ time, blob: new Promise(r => c.toBlob(b => { pending--; r(b); }, 'image/webp', quality)) });
+  }, () => pending > 4, progress);
+  const frames = [];
+  for (let i = 0; i < shots.length; i++) {
+    const blob = await shots[i].blob;
+    if (!blob || blob.type !== 'image/webp') throw new Error('Этот браузер не умеет сохранять WebP');
+    const end = i + 1 < shots.length ? shots[i + 1].time : Math.max(v.duration, shots[i].time + 1 / fps);
+    frames.push({ bytes: new Uint8Array(await blob.arrayBuffer()), duration: Math.max(1, Math.round(end * 1000) - Math.round(shots[i].time * 1000)) });
+  }
+  URL.revokeObjectURL(v.src);
+  return muxWebP(frames, c.width, c.height);
+}
+
+/** Видео -> WebM со звуком, быстрее реального времени */
+async function videoToWebM(file, strength, maxSide, fps, progress) {
+  if (!window.VideoEncoder) throw new Error('Браузер не поддерживает быстрое сжатие. Открой в свежем Chrome или Edge');
+  const v = await openVideo(file);
+  const c = videoCanvas(v, maxSide);
+  const config = {
+    width: c.width, height: c.height, framerate: fps, latencyMode: 'realtime',
+    bitrate: Math.round(Math.max(100000, Math.min(
+      c.width * c.height * fps * (0.1 - 0.085 * strength / 100),
+      file.size * 8 / v.duration * (0.8 - 0.6 * strength / 100) // не выше битрейта оригинала
+    )))
+  };
+  let codec;
+  for (const [name, id] of [['vp09.00.51.08', 'V_VP9'], ['vp8', 'V_VP8']]) {
+    if ((await VideoEncoder.isConfigSupported({ ...config, codec: name })).supported) { config.codec = name; codec = id; break; }
+  }
+  if (!codec) throw new Error('Такой размер видео не поддерживается: выбери сторону поменьше');
+
+  let audio = null;
+  try { audio = await encodeOpus(file, strength, p => progress('Звук', p), 96); }
+  catch (e) { if (!e.noAudio) throw e; }
+
+  const packets = [];
+  let error, lastKey = -10;
+  const enc = new VideoEncoder({ output: chunk => packets.push(packet(chunk)), error: e => error = e });
+  enc.configure(config);
+  await grabFrames(v, c, fps, time => {
+    if (error) throw error;
+    const frame = new VideoFrame(c, { timestamp: Math.round(time * 1e6) });
+    const keyFrame = time - lastKey >= 4;
+    if (keyFrame) lastKey = time;
+    enc.encode(frame, { keyFrame }); frame.close();
+  }, () => enc.encodeQueueSize > 8, p => progress('Видео', p));
+  await enc.flush(); enc.close();
+  if (error) throw error;
+  URL.revokeObjectURL(v.src);
+  return { blob: muxWebM({ packets, codec, width: c.width, height: c.height }, audio, v.duration), silent: !audio };
+}
+
+const $ = id => document.getElementById(id);
+const fmt = b => b > 1048576 ? (b / 1048576).toFixed(2) + ' МБ' : (b / 1024).toFixed(1) + ' КБ';
+let file, kind, beforeUrl, timer, job = 0, busy = false, urls = [];
+
+function clearResults() {
+  urls.forEach(u => URL.revokeObjectURL(u)); urls = [];
+  document.querySelectorAll('.dl').forEach(a => a.style.display = 'none');
+  $('player').innerHTML = '';
+  $('grid').hidden = true;
+}
+
+function output(linkId, blob, suffix, label) {
+  const url = URL.createObjectURL(blob); urls.push(url);
+  const a = $(linkId);
+  a.href = url;
+  a.download = file.name.replace(/\.[^.]+$/, '') + '-min.' + suffix;
+  a.textContent = `${label} (${fmt(blob.size)})`;
+  a.style.display = 'block';
+  return url;
+}
+
+function preview(tag, url) {
+  const el = document.createElement(tag);
+  el.src = url; el.controls = true;
+  $('player').append(el);
+}
+
+const summary = blob => {
+  const diff = Math.round((1 - blob.size / file.size) * 100);
+  return `${fmt(file.size)} → ${fmt(blob.size)}` + (diff > 0 ? ` (−${diff}%)` : '. Вес не уменьшился: увеличь силу сжатия');
+};
+
+async function run() {
+  if (!file || busy) return;
+  const id = ++job, strength = +$('power').value, side = +$('size').value, fps = +$('fps').value;
+  const heavy = kind !== 'image', started = performance.now();
+  clearResults();
+  if (heavy) setBusy(true);
+  const progress = label => p => $('info').textContent = `${label}: ${Math.round(p * 100)}%. Не закрывай и не сворачивай вкладку`;
+  $('info').textContent = 'Сжимаю...';
+  try {
+    if (kind === 'image') {
+      const { blob, width, height } = await compressToWebP(file, strength, side);
+      if (id !== job) return;
+      $('after').src = output('download', blob, 'webp', 'Скачать WebP');
+      $('grid').hidden = false;
+      $('info').textContent = `${summary(blob)}, ${width}×${height}`;
+    } else if (kind === 'audio') {
+      const blob = await compressAudio(file, strength, progress('Звук'));
+      preview('audio', output('download', blob, 'ogg', 'Скачать звук'));
+      $('info').textContent = summary(blob);
+    } else if ($('mode').value === 'webm') {
+      const { blob, silent } = await videoToWebM(file, strength, side, fps, (label, p) => progress(label)(p));
+      preview('video', output('download', blob, 'webm', 'Скачать видео'));
+      $('info').textContent = summary(blob) + (silent ? '. Без звука: дорожка не найдена или не читается' : '');
+    } else {
+      const webp = await videoToWebP(file, strength, side, fps, progress('Кадры'));
+      const img = document.createElement('img');
+      img.src = output('download', webp, 'webp', 'Скачать WebP');
+      $('player').append(img);
+      let total = webp.size, note = '';
+      try {
+        const sound = await compressAudio(file, strength, progress('Звук'));
+        preview('audio', output('download2', sound, 'ogg', 'Скачать звук'));
+        total += sound.size;
+      } catch (e) { note = '. ' + e.message; }
+      $('info').textContent = summary({ size: total }) + note;
+    }
+  } catch (e) {
+    if (id === job) $('info').textContent = 'Ошибка: ' + e.message;
+  } finally {
+    if (heavy) {
+      setBusy(false);
+      if (!$('info').textContent.startsWith('Ошибка')) $('info').textContent += `. Готово за ${((performance.now() - started) / 1000).toFixed(1)} с`;
+    }
+  }
+}
+
+function setBusy(on) {
+  busy = on;
+  ['file', 'power', 'size', 'mode', 'fps', 'speed', 'go'].forEach(i => $(i).disabled = on);
+  document.querySelectorAll('.types button').forEach(b => b.disabled = on);
+}
+
+function load(f) {
+  if (!f || busy) return;
+  job++; clearTimeout(timer); clearResults();
+  kind = detectKind(f);
+  file = kind ? f : null;
+  $('go').hidden = !kind || kind === 'image';
+  $('videoOpts').hidden = kind !== 'video';
+  $('speedRow').hidden = kind !== 'video';
+  $('sizeRow').hidden = kind === 'audio';
+  if (!kind) { $('info').textContent = 'Формат не поддерживается'; return; }
+  const names = { image: 'Фото', audio: 'Звук', video: 'Видео' };
+  $('info').textContent = `${names[kind]}: ${f.name}, ${fmt(f.size)}`;
+  if (kind === 'image') {
+    URL.revokeObjectURL(beforeUrl);
+    beforeUrl = URL.createObjectURL(f);
+    $('before').src = beforeUrl;
+    run();
+  }
+}
+
+function later() {
+  if (kind !== 'image') return;
+  job++;
+  clearResults();
+  clearTimeout(timer);
+  timer = setTimeout(run, 200);
+}
+
+$('file').onchange = e => load(e.target.files[0]);
+$('go').onclick = run;
+document.querySelectorAll('.types button').forEach(b => b.onclick = () => {
+  $('file').accept = b.dataset.accept; // в окне выбора будут только файлы этого типа
+  $('file').value = '';
+  $('file').click();
+});
+$('drop').onclick = e => {
+  if (e.target !== $('file')) $('file').accept = 'image/*,audio/*,video/*,.mkv';
+};
+$('power').oninput = () => { $('val').textContent = $('power').value; later(); };
+$('size').onchange = later;
+['dragover', 'drop'].forEach(t => addEventListener(t, e => e.preventDefault()));
+addEventListener('drop', e => load(e.dataTransfer.files[0]));
+</script>
+</body>
+</html>
