@@ -1,0 +1,26 @@
+[package]
+name = "pocketnodes"
+version = "2.0.0"
+edition = "2021"
+description = "PocketNodes (ARTEX) — мобильный редактор нодов с Lua, переписан на Rust"
+build = "build.rs"
+
+[lib]
+name = "pocketnodes"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "pocketnodes"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false
+strip = true
+codegen-units = 4
+
+[profile.dev]
+opt-level = 1
